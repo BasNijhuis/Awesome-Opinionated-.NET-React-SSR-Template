@@ -78,6 +78,7 @@ void MakeFixture(string root)
         "using Acme.Api;\n"
             + "var database = builder.AddDatabase(\"acme\");\n"
             + "var cs = config.GetConnectionString(\"acme\");\n"
+            + "// env: ConnectionStrings__acme=Host=localhost\n"
             + "builder.AddJavaScriptApp(\"acme-web\", webPath);\n"
             + "builder.AddDotnetProject(\"acme-api\", \"../../Services/Acme.Api/Acme.Api.csproj\");\n"
             + "builder.AddParameter(\"postgres-password\", \"acme-dev\");\n"
@@ -200,6 +201,7 @@ Console.WriteLine("A. full apply (in place)");
     Check("using rewritten", prog.Contains("using Contoso.Api;"));
     Check("database name rewritten (bare word)", prog.Contains("AddDatabase(\"shopdb\")"));
     Check("connection string name rewritten", prog.Contains("GetConnectionString(\"shopdb\")"));
+    Check("connection string env var rewritten", prog.Contains("ConnectionStrings__shopdb="));
     Check("web resource rewritten", prog.Contains("AddJavaScriptApp(\"contoso-web\""));
     Check("api resource rewritten", prog.Contains("AddDotnetProject(\"contoso-api\""));
     Check(
@@ -433,6 +435,104 @@ Console.WriteLine("J. agent config rebranded, setup docs preserved");
         "setup skill left verbatim (Acme examples intact)",
         Read(f, ".claude/skills/setup-template/SKILL.md").Contains("Acme.slnx")
     );
+}
+
+// === K. Dotted prefix: namespaces keep the dots, glued identifiers drop them ===========
+Console.WriteLine("K. dotted prefix (Contoso.Shop)");
+{
+    var f = NewDir("k");
+    MakeFixture(f);
+    Write(
+        f,
+        "src/Services/Acme.AppHost/AppHost.cs",
+        "builder.AddProject<Projects.Acme_Api>(\"acme-api\");\n"
+    );
+    Write(
+        f,
+        "src/Misc/Acme.ApiClient/Acme.ApiClient.csproj",
+        "<AcmeRepoRoot>x</AcmeRepoRoot> --class-name AcmeApiClient --namespace-name Acme.ApiClient\n"
+    );
+    var (exit, _) = RunSetup(f, "--yes", "--prefix=Contoso.Shop");
+    Check("exits 0", exit == 0);
+    Check("slnx keeps the dot", Has(f, "Contoso.Shop.slnx"));
+    Check(
+        "project folder keeps the dot",
+        Has(f, "src/Services/Contoso.Shop.Api/Contoso.Shop.Api.csproj")
+    );
+
+    var unit = "src/Kernel/Contoso.Shop.Kernel.Infrastructure/ContosoShopUnitOfWork.cs";
+    Check("glued identifier file drops the dot", Has(f, unit));
+    Check(
+        "class drops the dot, namespace keeps it",
+        Read(f, unit).Contains("class ContosoShopUnitOfWork")
+            && Read(f, unit).Contains("namespace Contoso.Shop.Kernel.Infrastructure;")
+    );
+    Check(
+        "Aspire project type uses underscores",
+        Read(f, "src/Services/Contoso.Shop.AppHost/AppHost.cs")
+            .Contains("Projects.Contoso_Shop_Api")
+    );
+    var client = Read(f, "src/Misc/Contoso.Shop.ApiClient/Contoso.Shop.ApiClient.csproj");
+    Check(
+        "MSBuild property + class name drop the dot, namespace keeps it",
+        client.Contains("<ContosoShopRepoRoot>")
+            && client.Contains("--class-name ContosoShopApiClient")
+            && client.Contains("--namespace-name Contoso.Shop.ApiClient")
+    );
+    var prog = Read(f, "src/Services/Contoso.Shop.Api/Program.cs");
+    Check("kebab defaults split on dots", prog.Contains("AddDatabase(\"contoso-shop\")"));
+    Check("web default", Has(f, "src/Services/contoso-shop-web/package.json"));
+    Check(
+        "analyzer prefix defaults to dot-less upper case",
+        Read(f, "src/BuildingBlocks/Contoso.Shop.DomainAnalyzers/DiagnosticIds.cs")
+            .Contains("\"CONTOSOSHOP\"")
+    );
+}
+
+// === L. Copy into an existing (empty-history) git repo keeps it and renames everything ===
+Console.WriteLine("L. copy into an existing git repo");
+{
+    var src = NewDir("l-src");
+    MakeFixture(src);
+    var target = NewDir("l-out");
+    Process.Start(new ProcessStartInfo("git", ["-C", target, "init", "-q"]))!.WaitForExit();
+    Process
+        .Start(
+            new ProcessStartInfo(
+                "git",
+                ["-C", target, "remote", "add", "origin", "https://example.invalid/repo.git"]
+            )
+        )!
+        .WaitForExit();
+    var (exit, _) = RunSetup(src, "--yes", "--prefix=Contoso", "--target=" + target);
+    Check("exits 0", exit == 0);
+    Check("files renamed despite nothing being tracked", Has(target, "Contoso.slnx"));
+    Check(
+        "nested files renamed",
+        Has(target, "src/Kernel/Contoso.Kernel.Infrastructure/ContosoUnitOfWork.cs")
+            && !Has(target, "src/Kernel/Acme.Kernel.Infrastructure")
+    );
+    Check(
+        "existing repo (and its remote) kept by default",
+        Read(target, ".git/config").Contains("example.invalid")
+    );
+}
+
+// === M. --reinit-git=false / --no-reinit-git suppress the default fresh repo ==========
+Console.WriteLine("M. reinit-git opt-out");
+{
+    var src = NewDir("m-src");
+    MakeFixture(src);
+    var target = Path.Combine(tmpRoot, "m-out");
+    var (exit, _) = RunSetup(
+        src,
+        "--yes",
+        "--prefix=Contoso",
+        "--no-reinit-git",
+        "--target=" + target
+    );
+    Check("exits 0", exit == 0);
+    Check("no git repo created", Has(target, "Contoso.slnx") && !Has(target, ".git"));
 }
 
 // --- cleanup --------------------------------------------------------------------------

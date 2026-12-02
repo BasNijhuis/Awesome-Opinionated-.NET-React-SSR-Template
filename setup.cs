@@ -52,14 +52,17 @@ if (flags.ContainsKey("help") || flags.ContainsKey("h"))
         Options:
           --target=<dir>             Where to create the project. Empty/"." = rename in place;
                                      any other path copies the template there first, then renames.
-          --prefix=<Name>            Namespace/assembly/folder prefix (PascalCase, e.g. Contoso)
+          --prefix=<Name>            Namespace/assembly/folder prefix (PascalCase, optionally dotted,
+                                     e.g. Contoso or Contoso.Shop)
           --analyzer-prefix=<NAME>   Analyzer diagnostic-id prefix (e.g. CTSO -> CTSO001)
           --web=<name>               Frontend folder + pnpm + Aspire resource name (kebab)
           --api=<name>               Aspire API resource name (kebab)
           --db=<name>                Database name — also the Aspire resource name (kebab; no underscores)
           --db-password=<value>      Local-dev Postgres password (local only)
           --title=<text>            Project display title (README H1)
-          --reinit-git               Wipe template git history and create a fresh initial commit
+          --reinit-git[=false]       Wipe git history and create a fresh initial commit. Default:
+                                     on when copying to a target that has no .git, else off.
+                                     --no-reinit-git forces it off.
           --keep-tooling             Keep setup.cs / wrappers / setup skill files afterwards
           --dry-run                  Print planned changes, write nothing
           --yes, -y                  Accept all defaults, no prompts
@@ -113,10 +116,11 @@ string Ask(string flag, string label, string @default, Func<string, string?>? va
     }
 }
 
+// A prefix is one or more dot-separated PascalCase segments: `Contoso` or `Contoso.Shop`.
 string? ValidatePrefix(string v) =>
-    Regex.IsMatch(v, "^[A-Za-z][A-Za-z0-9]*$")
+    Regex.IsMatch(v, @"^[A-Za-z][A-Za-z0-9]*(\.[A-Za-z][A-Za-z0-9]*)*$")
         ? null
-        : "Prefix must start with a letter and contain only letters/digits (PascalCase, e.g. Contoso).";
+        : "Prefix must be PascalCase letters/digits, optionally dot-separated (e.g. Contoso or Contoso.Shop).";
 
 string? ValidateKebab(string v) =>
     Regex.IsMatch(v, "^[a-z][a-z0-9-]*$")
@@ -139,12 +143,31 @@ var prefix = Ask(
     "Acme",
     ValidatePrefix
 );
-var kebab = Regex.Replace(prefix, "(?<=.)([A-Z])", "-$1").ToLowerInvariant();
+
+// Kebab per dot-segment, splitting at word boundaries (ShopFront -> shop-front, ACMECorp ->
+// acme-corp, Contoso.Shop -> contoso-shop).
+var kebab = string.Join(
+    '-',
+    prefix
+        .Split('.')
+        .Select(s =>
+            Regex
+                .Replace(s, "(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "-")
+                .ToLowerInvariant()
+        )
+);
+
+// A dotted prefix is fine in namespaces / assembly names / paths (Contoso.Shop.Api), but not where
+// `Acme` is glued to an identifier (AcmeUnitOfWork, the AcmeRepoRoot MSBuild property) — there the
+// dots are dropped (ContosoShopUnitOfWork). Aspire's generated project types use underscores
+// (Projects.Acme_Api -> Projects.Contoso_Shop_Api). For a single-segment prefix all three coincide.
+var identifierPrefix = prefix.Replace(".", "");
+var underscorePrefix = prefix.Replace('.', '_');
 
 var analyzerPrefix = Ask(
     "analyzer-prefix",
     "Analyzer diagnostic-id prefix (e.g. CTSO -> CTSO001)",
-    prefix.ToUpperInvariant(),
+    identifierPrefix.ToUpperInvariant(),
     v => Regex.IsMatch(v, "^[A-Z][A-Z0-9]*$") ? null : "Use uppercase letters/digits (e.g. CTSO)."
 );
 
@@ -161,8 +184,11 @@ var title = Ask("title", "Project display title (README H1)", prefix, _ => null)
 
 bool AskYesNo(string flag, string label, bool @default)
 {
-    if (flags.ContainsKey(flag))
-        return true;
+    // `--flag` / `--flag=true` -> yes; `--flag=false` / `--no-flag` -> no.
+    if (flags.ContainsKey($"no-{flag}"))
+        return false;
+    if (flags.TryGetValue(flag, out var explicitValue))
+        return explicitValue?.Trim().ToLowerInvariant() is not ("false" or "no" or "n" or "0");
     if (nonInteractive)
         return @default;
     Console.Write($"{label} [{(@default ? "Y/n" : "y/N")}]: ");
@@ -172,12 +198,19 @@ bool AskYesNo(string flag, string label, bool @default)
     return input is "y" or "yes";
 }
 
+// Copying into a directory that is already a git repo (e.g. a freshly cloned, empty remote) must
+// not wipe that repo by default — only initialize one when the target has none.
+var targetHasGit = copying && Directory.Exists(Path.Combine(targetRoot, ".git"));
 var reinitGit = AskYesNo(
     "reinit-git",
     copying
-        ? "Initialize a fresh git repo in the new project?"
+        ? (
+            targetHasGit
+                ? "Target is already a git repo — wipe it and initialize a fresh one?"
+                : "Initialize a fresh git repo in the new project?"
+        )
         : "Wipe template git history and start fresh?",
-    @default: copying
+    @default: copying && !targetHasGit
 );
 var removeTooling =
     !flags.ContainsKey("keep-tooling")
@@ -254,8 +287,18 @@ var repoRoot = (copying && !dryRun) ? targetRoot : sourceRoot;
 // ---------------------------------------------------------------------------------------
 // Replacement plan. Order matters: the most specific lowercase compounds first, then the
 // bare db name (word-boundary), then the all-caps analyzer prefix, then the PascalCase
-// prefix as a plain substring (so AcmeUnitOfWork, Acme.Api, Acme.Kernel all flow through).
+// prefix as a substring (so AcmeUnitOfWork, Acme.Api, Acme.Kernel all flow through).
 // ---------------------------------------------------------------------------------------
+
+// Single pass (no cascading when the new prefix itself contains "Acme", e.g. AcmeCorp). The form
+// depends on what follows the token: an identifier char -> dot-less, `_` -> underscored, else as-is.
+string ReplacePrefix(string text) => prefix == "Acme" ? text : Regex.Replace(text, "Acme", m =>
+        {
+            var next = m.Index + m.Length < text.Length ? text[m.Index + m.Length] : '\0';
+            return next == '_' ? underscorePrefix
+                : char.IsAsciiLetterOrDigit(next) ? identifierPrefix
+                : prefix;
+        });
 var literalReplacements = new List<(string From, string To)>
 {
     ("acme-web", web), // also covers "acme-web-prepare" -> "<web>-prepare"
@@ -270,28 +313,24 @@ string ApplyReplacements(string text)
         if (from != to)
             text = text.Replace(from, to);
 
-    // Bare PostgreSQL database name (AddDatabase("acme") / GetConnectionString("acme")).
+    // Bare PostgreSQL database name (AddDatabase("acme") / GetConnectionString("acme") /
+    // ConnectionStrings__acme). Letter/digit boundaries, not \b — `_` is a word char in regex.
     if (db != "acme")
-        text = Regex.Replace(text, @"\bacme\b", db);
+        text = Regex.Replace(text, "(?<![A-Za-z0-9])acme(?![A-Za-z0-9])", db);
 
     // Analyzer diagnostic-id prefix (ACME001 ...). All-caps, distinct from "Acme".
     if (analyzerPrefix != "ACME")
         text = text.Replace("ACME", analyzerPrefix);
 
     // Namespace / assembly / folder prefix. Distinctive PascalCase token — substring is safe.
-    if (prefix != "Acme")
-        text = text.Replace("Acme", prefix);
-
-    return text;
+    return ReplacePrefix(text);
 }
 
 string ApplyPathReplacements(string segment)
 {
     if (web != "acme-web")
         segment = segment.Replace("acme-web", web);
-    if (prefix != "Acme")
-        segment = segment.Replace("Acme", prefix);
-    return segment;
+    return ReplacePrefix(segment);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -354,8 +393,11 @@ bool IsSkipped(string rel) =>
 
 List<string> GetFiles()
 {
-    var tracked = Run("git", $"-C \"{repoRoot}\" ls-files");
-    if (tracked is not null)
+    // A fresh copy is never tracked (the target may be a git repo with no or unrelated commits),
+    // and the copy already skipped build artifacts — so walk it. Same when nothing is tracked.
+    var renamingCopy = copying && !dryRun;
+    var tracked = renamingCopy ? null : Run("git", $"-C \"{repoRoot}\" ls-files");
+    if (!string.IsNullOrWhiteSpace(tracked))
         return tracked
             .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .ToList();
@@ -440,7 +482,12 @@ foreach (var rel in files.OrderByDescending(f => f.Count(c => c == '/')))
     }
 
     Directory.CreateDirectory(Path.GetDirectoryName(to)!);
-    if (isGitRepo && Run("git", $"-C \"{repoRoot}\" mv -k \"{rel}\" \"{newRel}\"") is not null)
+    // `git mv -k` exits 0 even when it skips an untracked file, so check the file actually moved.
+    if (
+        isGitRepo
+        && Run("git", $"-C \"{repoRoot}\" mv -k \"{rel}\" \"{newRel}\"") is not null
+        && File.Exists(to)
+    )
     {
         // git mv handled it
     }
