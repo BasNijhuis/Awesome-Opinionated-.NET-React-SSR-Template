@@ -23,7 +23,8 @@ First, check repo state:
 - If a `<Prefix>.slnx` already exists (no `Acme.slnx`), the rename has been done — skip to Step 1.
 - If `Acme.slnx` **still exists**, do the following.
 
-1. **Collect the inputs.** Ask the user for the namespace prefix and **where the project should be
+1. **Collect the inputs.** Ask the user for the namespace prefix (one PascalCase word, or dotted
+   like `Contoso.Shop`) and **where the project should be
    created** (a target directory, or in place); derive sensible defaults for the rest and confirm them
    in one go (analyzer prefix = upper-cased prefix; web = `<kebab>-web`; api = `<kebab>-api`; db =
    `<kebab>`; title = the prefix). Let them override any. Only the prefix is strictly required.
@@ -47,7 +48,8 @@ First, check repo state:
    Pass `--yes` so the script never blocks on a prompt (you've already gathered the answers). Add
    `--target=...` for a new location. Do
    **not** pass `--reinit-git` or `--remove-tooling` here — those are end-of-flow choices offered in
-   Step 7 (note: a `--target` copy already initializes a fresh git repo by default).
+   Step 7 (note: a `--target` copy already initializes a fresh git repo by default — unless the
+   target is already a git repo, e.g. a cloned empty remote, which is kept as-is).
 3. **Verify it took.** Confirm `Acme.slnx` is gone and a `<Prefix>.slnx` exists (in the target dir if
    you used `--target`), and that the script exited 0. If it failed (e.g. not run from the repo root,
    or a non-empty target), fix the inputs and retry rather than hand-editing files. From here on, work
